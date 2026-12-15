@@ -1,0 +1,612 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  DrBinary's Chatwoot (community edition) on one EC2 instance with RDS PostgreSQL and S3, adapted from mydocly's
+  deployment: everything in one stack.
+
+# How to use it: deployment/drbinary/README.md. The comments here say why things are as they are.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    ref:
+      - at: deployment/drbinary/README.md
+        has: deploy, first install, upgrade procedure
+
+Parameters:
+  ChatDomain:
+    Type: String
+    Description: Public host of the chat, such as chat.example.com. Its A record must point at the stack's Elastic IP.
+    AllowedPattern: "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+  SuperAdminEmail:
+    Type: String
+    Description: Email of the super admin. Its password is generated and stored in Parameter Store.
+    AllowedPattern: "^[^\\s@'\"]+@[^\\s@'\"]+\\.[^\\s@'\"]+$"
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  InstanceSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: A public subnet of the VPC (a route to an internet gateway; the instance asks for its own public IP).
+  DatabaseSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least two subnets of the VPC, in different Availability Zones, for the database's subnet group.
+  ImageId:
+    Type: AWS::EC2::Image::Id
+    Description: >-
+      Amazon Linux 2023 x86_64 AMI. The latest: aws ssm get-parameter --name
+      /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text
+  InstanceType:
+    Type: String
+    Default: t3a.medium
+    Description: x86_64 only (the image is built for linux/amd64).
+  DatabaseInstanceClass:
+    Type: String
+    Default: db.t4g.small
+  ChatwootImage:
+    Type: String
+    Default: chatwoot/chatwoot:v4.19.1-ce
+    Description: >-
+      Image for the first start only; afterwards CHATWOOT_IMAGE in Parameter Store's <stack>/env is what runs. The
+      stack's own ECR repository is empty at first, so start with upstream's image and switch to ours (README).
+    AllowedPattern: "^[A-Za-z0-9./:_@-]+$"
+  PlatformAppName:
+    Type: String
+    Default: drbinary
+    Description: Platform app whose token the platform API uses (CHATWOOT_PLATFORM_TOKEN).
+  InstallationName:
+    Type: String
+    Default: DrBinary Inbox
+  BrandName:
+    Type: String
+    Default: DrBinary
+  BrandUrl:
+    Type: String
+    Default: https://drbinary.ai
+    Description: Also used as the widget's brand link.
+  LogoUrl:
+    Type: String
+    Default: ""
+  LogoDarkUrl:
+    Type: String
+    Default: ""
+  LogoThumbnailUrl:
+    Type: String
+    Default: ""
+  TermsUrl:
+    Type: String
+    Default: ""
+  PrivacyUrl:
+    Type: String
+    Default: ""
+
+Resources:
+  # ---------------------------------------------------------------- Images
+  Repository:
+    Type: AWS::ECR::Repository
+    # Images are kept when the stack is deleted, like the database's final snapshot and the attachments.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  # ---------------------------------------------------------------- Attachments
+  AttachmentsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      # No versioning and no CORS, as on the first deployment: Chatwoot deletes attachments it no longer needs, and
+      # uploads go through Rails, not from the browser.
+
+  AttachmentsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AttachmentsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt AttachmentsBucket.Arn
+              - !Sub "${AttachmentsBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # Chatwoot's config/storage.yml passes AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY to the SDK even when empty, and
+  # whether it then falls back to the instance's role is untested, so it gets a key limited to this bucket.
+  AttachmentsUser:
+    Type: AWS::IAM::User
+    Properties:
+      Policies:
+        - PolicyName: chatwoot-attachments
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt AttachmentsBucket.Arn
+              - Effect: Allow
+                Action: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+                Resource: !Sub "${AttachmentsBucket.Arn}/*"
+
+  AttachmentsAccessKey:
+    Type: AWS::IAM::AccessKey
+    Properties:
+      UserName: !Ref AttachmentsUser
+
+  AttachmentsAccessKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Secret access key of the Chatwoot attachments user (its key ID is the AttachmentsAccessKey resource).
+      SecretString: !GetAtt AttachmentsAccessKey.SecretAccessKey
+
+  # ---------------------------------------------------------------- Network
+  InstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Chatwoot instance - HTTP and HTTPS from anywhere (Caddy); no SSH, it is operated through SSM
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        # The instance is the public web server (Caddy terminates TLS; there is no load balancer).
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP (redirected to HTTPS)
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS
+        - IpProtocol: udp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTP/3
+
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Chatwoot database - PostgreSQL from the Chatwoot instance only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref InstanceSecurityGroup
+          Description: Chatwoot instance
+
+  # Created on its own and associated by the instance itself (see UserData): the stack waits for the instance's
+  # signal before anything that depends on it, and Caddy needs the address before that to get its certificate.
+  ElasticIp:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+
+  # ---------------------------------------------------------------- Database
+  DatabasePasswordSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Master password of the Chatwoot database (user chatwoot)
+      GenerateSecretString:
+        PasswordLength: 40
+        # Letters and digits only: the password goes into a Compose env file, where $ and quotes are interpreted.
+        ExcludePunctuation: true
+
+  DatabaseSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Chatwoot database
+      SubnetIds: !Ref DatabaseSubnetIds
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    # A final snapshot on delete or replacement; deletion protection must also be turned off before either.
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: postgres
+      # PostgreSQL 16 offers the vector extension the schema needs; the master user can create it.
+      EngineVersion: "16"
+      DBInstanceClass: !Ref DatabaseInstanceClass
+      AllocatedStorage: "20"
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: chatwoot_production
+      MasterUsername: chatwoot
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DatabasePasswordSecret}}}"
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      VPCSecurityGroups: [!Ref DatabaseSecurityGroup]
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 7
+      CopyTagsToSnapshot: true
+      DeletionProtection: true
+
+  # ---------------------------------------------------------------- Instance
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
+      Policies:
+        - PolicyName: chatwoot-instance
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # The settings and secrets under /<stack>/ (written at first boot, read on every redeploy).
+              - Effect: Allow
+                Action: ["ssm:GetParameter", "ssm:PutParameter"]
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/*"
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref DatabasePasswordSecret, !Ref AttachmentsAccessKeySecret]
+              - Effect: Allow
+                Action: ec2:AssociateAddress
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/${ElasticIp.AllocationId}"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  InstanceLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+
+  Instance:
+    Type: AWS::EC2::Instance
+    # The user data signals when Chatwoot answers, so a failed first boot fails the stack instead of passing silently.
+    # Create the stack with --on-failure DO_NOTHING: on a rollback the database's deletion protection blocks it.
+    CreationPolicy:
+      ResourceSignal:
+        Timeout: PT45M
+    # Changing UserData stops and starts the instance but does not run the script again. Changing ImageId replaces
+    # the instance: the new one finds <stack>/env in Parameter Store and starts the same installation (Redis's queue
+    # is lost). Termination protection must be turned off first.
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      # A public IP at launch even when the subnet does not hand them out (drcloud-dev-vpc's public subnet does not):
+      # the first boot needs the internet before it can associate the Elastic IP, which then replaces this address.
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          SubnetId: !Ref InstanceSubnetId
+          GroupSet: [!Ref InstanceSecurityGroup]
+          AssociatePublicIpAddress: true
+          DeleteOnTermination: true
+      IamInstanceProfile: !Ref InstanceProfile
+      LaunchTemplate:
+        LaunchTemplateId: !Ref InstanceLaunchTemplate
+        Version: !GetAtt InstanceLaunchTemplate.LatestVersionNumber
+      DisableApiTermination: true
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 30
+            VolumeType: gp3
+            Encrypted: true
+      Tags:
+        - Key: Name
+          Value: !Ref AWS::StackName
+      UserData:
+        Fn::Base64: !Join
+          - ""
+          - - !Sub |
+                #!/bin/bash
+                # First boot of the Chatwoot instance. The values come from the stack; the script itself is the
+                # plain text that follows.
+                set -Eeuo pipefail
+                STACK='${AWS::StackName}'
+                REGION='${AWS::Region}'
+                PREFIX='/${AWS::StackName}'
+                CHAT_DOMAIN='${ChatDomain}'
+                CHATWOOT_IMAGE='${ChatwootImage}'
+                ELASTIC_IP='${ElasticIp}'
+                ELASTIC_IP_ALLOCATION='${ElasticIp.AllocationId}'
+                REGISTRY='${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}'
+                DB_HOST='${Database.Endpoint.Address}'
+                DB_PASSWORD_SECRET='${DatabasePasswordSecret}'
+                BUCKET='${AttachmentsBucket}'
+                S3_KEY_ID='${AttachmentsAccessKey}'
+                S3_KEY_SECRET='${AttachmentsAccessKeySecret}'
+                mkdir -p /opt/chatwoot/setup
+                # Read by setup.rb, one KEY=VALUE per line (quoted heredoc: values are taken as they are).
+                cat > /opt/chatwoot/setup/settings <<'CHATWOOT_SETTINGS'
+                SUPER_ADMIN_EMAIL=${SuperAdminEmail}
+                PLATFORM_APP_NAME=${PlatformAppName}
+                INSTALLATION_NAME=${InstallationName}
+                BRAND_NAME=${BrandName}
+                BRAND_URL=${BrandUrl}
+                LOGO=${LogoUrl}
+                LOGO_DARK=${LogoDarkUrl}
+                LOGO_THUMBNAIL=${LogoThumbnailUrl}
+                TERMS_URL=${TermsUrl}
+                PRIVACY_URL=${PrivacyUrl}
+                CHATWOOT_SETTINGS
+            - |
+                export HOME=/root AWS_DEFAULT_REGION="$REGION"
+                signal() { /opt/aws/bin/cfn-signal -e "$1" --stack "$STACK" --resource Instance --region "$REGION"; }
+                trap 'signal 1' ERR
+
+                dnf install -y docker aws-cfn-bootstrap
+                systemctl enable --now docker
+                # Docker Compose v2.40.3, as on the first instance, checked against the release's checksum.
+                mkdir -p /usr/libexec/docker/cli-plugins
+                cd /usr/libexec/docker/cli-plugins
+                curl -fsSLO https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64
+                curl -fsSLO https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64.sha256
+                sha256sum -c docker-compose-linux-x86_64.sha256
+                rm docker-compose-linux-x86_64.sha256
+                mv docker-compose-linux-x86_64 docker-compose
+                chmod +x docker-compose
+                # 2 GB of swap: asset-heavy Rails boots and migrations spike memory.
+                dd if=/dev/zero of=/swapfile bs=1M count=2048
+                chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+                echo '/swapfile none swap sw 0 0' >> /etc/fstab
+
+                # The stack's Elastic IP. The instance associates it itself: the stack would only do it after this
+                # script signals, and Caddy needs it before then.
+                IMDS_TOKEN=$(curl -fsS -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+                INSTANCE_ID=$(curl -fsS -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+                aws ec2 associate-address --instance-id "$INSTANCE_ID" --allocation-id "$ELASTIC_IP_ALLOCATION" --allow-reassociation
+
+                # Copies of deployment/drbinary/docker-compose.yaml, Caddyfile and deploy.sh: keep them identical.
+                cd /opt/chatwoot
+                cat > docker-compose.yaml <<'CHATWOOT_FILE'
+                # DrBinary's Chatwoot on one EC2 instance.
+                # On the instance: this file, Caddyfile and .env (from .env.example) in one folder; run ./deploy.sh.
+                # PostgreSQL is RDS and attachments are S3, so nothing here but Redis's queue is state.
+
+                x-app: &app
+                  image: ${CHATWOOT_IMAGE:?set CHATWOOT_IMAGE in .env to the tag build.sh printed}
+                  env_file: .env
+                  environment:
+                    NODE_ENV: production
+                    RAILS_ENV: production
+                    INSTALLATION_ENV: docker
+                  restart: always
+                  # A real PID 1 that reaps exited children. Without it Puma is PID 1 and never reaps: every health check left a
+                  # zombie `ssl_client` behind, and after ~38 h the container hit its 4,581-task limit and failed (2026-11-21).
+                  init: true
+                  logging:
+                    driver: json-file
+                    options: { max-size: "50m", max-file: "5" }
+
+                services:
+                  rails:
+                    <<: *app
+                    depends_on: [redis]
+                    entrypoint: docker/entrypoints/rails.sh
+                    command: ["bundle", "exec", "rails", "s", "-p", "3000", "-b", "0.0.0.0"]
+                    expose: ["3000"]
+                    healthcheck:
+                      # As if through Caddy: with FORCE_SSL a plain-HTTP request is redirected to HTTPS, which wget then tried.
+                      test: ["CMD", "wget", "-qO-", "--header", "X-Forwarded-Proto: https", "http://127.0.0.1:3000/health"]
+                      interval: 30s
+                      timeout: 5s
+                      retries: 5
+                      start_period: 90s
+
+                  sidekiq:
+                    <<: *app
+                    depends_on: [redis]
+                    command: ["bundle", "exec", "sidekiq", "-C", "config/sidekiq.yml"]
+
+                  redis:
+                    image: redis:7-alpine
+                    restart: always
+                    env_file: .env
+                    command: ["sh", "-c", "redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+                    volumes: [redis_data:/data]
+
+                  caddy:
+                    image: caddy:2-alpine
+                    restart: always
+                    depends_on: [rails]
+                    env_file: .env
+                    ports: ["80:80", "443:443"]
+                    volumes:
+                      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+                      - caddy_data:/data
+                      - caddy_config:/config
+
+                volumes:
+                  redis_data:
+                  caddy_data:
+                  caddy_config:
+                CHATWOOT_FILE
+                cat > Caddyfile <<'CHATWOOT_FILE'
+                # TLS (Let's Encrypt, automatic) and the reverse proxy; websockets (/cable) pass through as they are.
+                # CHAT_DOMAIN's A record must point at the instance before the first start, or the certificate fails.
+                {$CHAT_DOMAIN} {
+                	encode zstd gzip
+                	reverse_proxy rails:3000
+                }
+                CHATWOOT_FILE
+                cat > deploy.sh <<'CHATWOOT_FILE'
+                #!/usr/bin/env bash
+                # On the instance, in the folder holding docker-compose.yaml, Caddyfile and .env.
+                # First install and every upgrade: set CHATWOOT_IMAGE in .env to the new tag, then run this.
+                # Migrations run before the new containers start; `db:chatwoot_prepare` also creates the schema on first run.
+                set -euo pipefail
+                cd "$(dirname "$0")"
+
+                IMAGE="$(grep -E '^CHATWOOT_IMAGE=' .env | cut -d= -f2-)"
+                [ -n "$IMAGE" ] || { echo "CHATWOOT_IMAGE is not set in .env" >&2; exit 1; }
+                # Our own image is in ECR and needs a login; upstream's community image on Docker Hub does not.
+                case "$IMAGE" in
+                  *.dkr.ecr.*.amazonaws.com/*)
+                    REGION="$(echo "$IMAGE" | cut -d. -f4)"
+                    aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "${IMAGE%%/*}"
+                    ;;
+                esac
+
+                docker compose pull rails sidekiq
+                docker compose up -d redis
+                docker compose run --rm -e POSTGRES_STATEMENT_TIMEOUT=600s rails bundle exec rails db:chatwoot_prepare
+                docker compose up -d --remove-orphans
+                docker compose ps
+                CHATWOOT_FILE
+                chmod 755 deploy.sh
+
+                cat > setup/setup.rb <<'CHATWOOT_FILE'
+                # Run once by the first boot through `rails runner`, before Caddy starts: the installation's branding,
+                # the super admin and the platform app, then the onboarding page is closed (until then whoever opens
+                # it first becomes super admin). Prints the platform app's token on a line of its own.
+                settings = File.readlines('/setup/settings', chomp: true).reject(&:empty?).to_h { |line| line.split('=', 2) }
+                email = settings.delete('SUPER_ADMIN_EMAIL')
+                platform_app_name = settings.delete('PLATFORM_APP_NAME')
+
+                # WEBHOOK_TIMEOUT: 15 s instead of Chatwoot's default 5 s, so a slow agent-bot webhook does not time out.
+                # Blank settings (logos, terms, privacy) are skipped so Chatwoot keeps its own defaults.
+                configs = settings.reject { |_, v| v.to_s.empty? }.merge('WIDGET_BRAND_URL' => settings['BRAND_URL'], 'DISPLAY_MANIFEST' => false, 'WEBHOOK_TIMEOUT' => 15)
+                configs.each do |name, value|
+                  config = InstallationConfig.find_or_initialize_by(name: name)
+                  config.value = value
+                  config.save!
+                end
+
+                password = ENV.fetch('SUPER_ADMIN_PASSWORD')
+                user = User.new(name: 'Super Admin', email: email, password: password, password_confirmation: password)
+                user.type = 'SuperAdmin'
+                user.confirm
+                user.save!
+
+                platform_app = PlatformApp.create!(name: platform_app_name)
+                Redis::Alfred.delete(Redis::Alfred::CHATWOOT_INSTALLATION_ONBOARDING)
+                puts "PLATFORM_TOKEN=#{platform_app.access_token.token}"
+                CHATWOOT_FILE
+
+                umask 077
+                if aws ssm get-parameter --name "$PREFIX/env" > /dev/null 2>&1; then
+                  # A replacement instance: the installation exists. Take its settings and start it.
+                  aws ssm get-parameter --name "$PREFIX/env" --with-decryption --query Parameter.Value --output text > .env
+                else
+                  SECRET_KEY_BASE=$(openssl rand -hex 64)
+                  REDIS_PASSWORD=$(openssl rand -hex 32)
+                  # Chatwoot requires an uppercase letter, a lowercase letter, a digit and a special character.
+                  SUPER_ADMIN_PASSWORD="$(openssl rand -hex 12)Aa1!"
+                  DB_PASSWORD=$(aws secretsmanager get-secret-value --secret-id "$DB_PASSWORD_SECRET" --query SecretString --output text)
+                  S3_SECRET=$(aws secretsmanager get-secret-value --secret-id "$S3_KEY_SECRET" --query SecretString --output text)
+                  cat > .env <<CHATWOOT_ENV
+                # The format of deployment/drbinary/.env.example. Edit it in Parameter Store ($PREFIX/env), not here.
+                CHATWOOT_IMAGE=$CHATWOOT_IMAGE
+                CHAT_DOMAIN=$CHAT_DOMAIN
+                FRONTEND_URL=https://$CHAT_DOMAIN
+                FORCE_SSL=true
+                SECRET_KEY_BASE=$SECRET_KEY_BASE
+                ENABLE_ACCOUNT_SIGNUP=false
+                DISABLE_TELEMETRY=true
+                REDIS_URL=redis://redis:6379
+                REDIS_PASSWORD=$REDIS_PASSWORD
+                POSTGRES_HOST=$DB_HOST
+                POSTGRES_PORT=5432
+                POSTGRES_DATABASE=chatwoot_production
+                POSTGRES_USERNAME=chatwoot
+                POSTGRES_PASSWORD=$DB_PASSWORD
+                ACTIVE_STORAGE_SERVICE=amazon
+                S3_BUCKET_NAME=$BUCKET
+                AWS_REGION=$REGION
+                AWS_ACCESS_KEY_ID=$S3_KEY_ID
+                AWS_SECRET_ACCESS_KEY=$S3_SECRET
+                # Outbound mail is not set up: add SMTP_* and MAILER_SENDER_EMAIL as in .env.example.
+                RAILS_LOG_TO_STDOUT=true
+                LOG_LEVEL=info
+                CHATWOOT_ENV
+
+                  # The schema and the setup run before deploy.sh starts Caddy, so the onboarding page is never public.
+                  aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+                  docker compose up -d redis
+                  docker compose run --rm -e POSTGRES_STATEMENT_TIMEOUT=600s rails bundle exec rails db:chatwoot_prepare
+                  export SUPER_ADMIN_PASSWORD
+                  PLATFORM_TOKEN=$(docker compose run --rm -T -v /opt/chatwoot/setup:/setup:ro -e SUPER_ADMIN_PASSWORD \
+                    rails bundle exec rails runner /setup/setup.rb | sed -n 's/^PLATFORM_TOKEN=//p')
+                  [ -n "$PLATFORM_TOKEN" ]
+                fi
+                rm -rf setup
+
+                # Caddy gets its certificate on start, which needs the domain to resolve here. Wait up to 20 minutes;
+                # after that start anyway (Caddy keeps retrying).
+                for _ in $(seq 120); do
+                  [ "$(getent ahostsv4 "$CHAT_DOMAIN" | awk 'NR == 1 { print $1 }')" = "$ELASTIC_IP" ] && break
+                  sleep 10
+                done
+
+                ./deploy.sh
+
+                # Saved only once the installation runs, so a replacement instance never starts a half-made one.
+                if [ -n "${PLATFORM_TOKEN:-}" ]; then
+                  aws ssm put-parameter --name "$PREFIX/env" --type SecureString --value file://.env
+                  aws ssm put-parameter --name "$PREFIX/secret-key-base" --type SecureString --value "$SECRET_KEY_BASE"
+                  aws ssm put-parameter --name "$PREFIX/redis-password" --type SecureString --value "$REDIS_PASSWORD"
+                  aws ssm put-parameter --name "$PREFIX/super-admin-password" --type SecureString --value "$SUPER_ADMIN_PASSWORD"
+                  aws ssm put-parameter --name "$PREFIX/platform-token" --type SecureString --value "$PLATFORM_TOKEN"
+                fi
+
+                # Success once the rails container passes its own health check (/health), up to 5 minutes.
+                rails_health() { docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q rails)"; }
+                for _ in $(seq 30); do
+                  [ "$(rails_health)" = healthy ] && break
+                  sleep 10
+                done
+                [ "$(rails_health)" = healthy ]
+                signal 0
+
+Outputs:
+  ChatUrl:
+    Description: Chatwoot's address (CHATWOOT_URL for the platform API)
+    Value: !Sub "https://${ChatDomain}"
+  ElasticIp:
+    Description: Point the chat domain's A record here
+    Value: !Ref ElasticIp
+  InstanceId:
+    Description: For SSM Session Manager and Run Command
+    Value: !Ref Instance
+  RepositoryUri:
+    Description: ECR repository for build.sh
+    Value: !GetAtt Repository.RepositoryUri
+  AttachmentsBucketName:
+    Description: S3 bucket for attachments
+    Value: !Ref AttachmentsBucket
+  DatabaseEndpoint:
+    Description: RDS endpoint (database chatwoot_production, user chatwoot)
+    Value: !GetAtt Database.Endpoint.Address
+  DatabasePasswordSecretArn:
+    Description: Secrets Manager secret holding the database password
+    Value: !Ref DatabasePasswordSecret
+  ParameterPrefix:
+    Description: >-
+      Parameter Store path of the settings and secrets written at first boot (env, platform-token,
+      super-admin-password, secret-key-base, redis-password); not part of the stack, so delete them by hand
+    Value: !Sub "/${AWS::StackName}/"

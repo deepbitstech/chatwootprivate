@@ -1,0 +1,6 @@
+# TLS (Let's Encrypt, automatic) and the reverse proxy; websockets (/cable) pass through as they are.
+# CHAT_DOMAIN's A record must point at the instance before the first start, or the certificate fails.
+{$CHAT_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy rails:3000
+}

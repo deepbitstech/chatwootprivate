@@ -1,0 +1,61 @@
+# DrBinary's Chatwoot on one EC2 instance.
+# On the instance: this file, Caddyfile and .env (from .env.example) in one folder; run ./deploy.sh.
+# PostgreSQL is RDS and attachments are S3, so nothing here but Redis's queue is state.
+
+x-app: &app
+  image: ${CHATWOOT_IMAGE:?set CHATWOOT_IMAGE in .env to the tag build.sh printed}
+  env_file: .env
+  environment:
+    NODE_ENV: production
+    RAILS_ENV: production
+    INSTALLATION_ENV: docker
+  restart: always
+  # A real PID 1 that reaps exited children. Without it Puma is PID 1 and never reaps: every health check left a
+  # zombie `ssl_client` behind, and after ~38 h the container hit its 4,581-task limit and failed (2026-11-21).
+  init: true
+  logging:
+    driver: json-file
+    options: { max-size: "50m", max-file: "5" }
+
+services:
+  rails:
+    <<: *app
+    depends_on: [redis]
+    entrypoint: docker/entrypoints/rails.sh
+    command: ["bundle", "exec", "rails", "s", "-p", "3000", "-b", "0.0.0.0"]
+    expose: ["3000"]
+    healthcheck:
+      # As if through Caddy: with FORCE_SSL a plain-HTTP request is redirected to HTTPS, which wget then tried.
+      test: ["CMD", "wget", "-qO-", "--header", "X-Forwarded-Proto: https", "http://127.0.0.1:3000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+
+  sidekiq:
+    <<: *app
+    depends_on: [redis]
+    command: ["bundle", "exec", "sidekiq", "-C", "config/sidekiq.yml"]
+
+  redis:
+    image: redis:7-alpine
+    restart: always
+    env_file: .env
+    command: ["sh", "-c", "redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    volumes: [redis_data:/data]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: always
+    depends_on: [rails]
+    env_file: .env
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  redis_data:
+  caddy_data:
+  caddy_config:
